@@ -1,3 +1,5 @@
+import json
+from pathlib import Path
 from typing import Any
 
 from egd_dlms.config import CONFIG, METER, OBIS_CONFIG
@@ -10,6 +12,15 @@ from egd_dlms.models import CosemObject, MeterState
 # sémantickou znalost (OBIS -> device_class/scale/historie), takže je to
 # správné místo pro obecný plausibility-check nad rámec `assume_no_export`.
 ANOMALY_FILTER = CONFIG.get("anomaly_filter", {})
+
+# Perzistence poslední platné hodnoty přes restart add-onu. Bez tohohle
+# cold-start (prázdné _previous_values) slepě přijme PRVNÍ čtení po
+# startu jako kotvu bez ověření - pokud je zrovna tahle první hodnota
+# poškozená (viz 2026-12-02 recidiva, kontejner restartován uprostřed
+# běhu), filtr se "otráví" a od tý chvíle naopak zahazuje VŠECHNY
+# budoucí SPRÁVNÉ hodnoty (liší se od špatné kotvy o víc než max_jump).
+_RUNTIME_DIR = Path(CONFIG.get("runtime", {}).get("directory", "runtime"))
+_STATE_FILE = _RUNTIME_DIR / "anomaly_filter_state.json"
 
 
 class ObisDecoder:
@@ -27,7 +38,24 @@ class ObisDecoder:
         # co export skutečně mají (FVE/baterie) - je to opt-in přes
         # `meter.assume_no_export: true` v configu.
         self.assume_no_export = bool(METER.get("assume_no_export", False))
-        self._previous_values: dict[str, float] = {}
+        self._previous_values: dict[str, float] = self._load_previous_values()
+
+    def _load_previous_values(self) -> dict[str, float]:
+        try:
+            if _STATE_FILE.exists():
+                data = json.loads(_STATE_FILE.read_text(encoding="utf-8"))
+                if isinstance(data, dict):
+                    return {k: float(v) for k, v in data.items()}
+        except Exception as e:
+            self.logger.warning("Nelze načíst uložený stav anomaly_filter (%s), startuji s prázdným", e)
+        return {}
+
+    def _save_previous_values(self) -> None:
+        try:
+            _RUNTIME_DIR.mkdir(parents=True, exist_ok=True)
+            _STATE_FILE.write_text(json.dumps(self._previous_values), encoding="utf-8")
+        except Exception as e:
+            self.logger.warning("Nelze uložit stav anomaly_filter: %s", e)
 
     def decode(
         self,
@@ -86,6 +114,7 @@ class ObisDecoder:
 
             if mapping.get("device_class") in ("power", "energy"):
                 self._previous_values[key] = value
+                self._save_previous_values()
 
         return MeterState(values=values)
 

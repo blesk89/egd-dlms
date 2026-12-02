@@ -1,8 +1,20 @@
 from pathlib import Path
 
+import pytest
+
 from egd_dlms.decoder import ObisDecoder
 from egd_dlms.dlms.parser import DlmsPushParser
 from egd_dlms.models import CosemObject
+
+
+@pytest.fixture(autouse=True)
+def isolated_runtime_state(tmp_path, monkeypatch):
+    """Kazdy test musi startovat s prazdnym perzistovanym stavem filtru,
+    jinak si testy navzajem znecisti _previous_values pres STATE_FILE."""
+    import egd_dlms.decoder as decoder_mod
+
+    monkeypatch.setattr(decoder_mod, "_RUNTIME_DIR", tmp_path)
+    monkeypatch.setattr(decoder_mod, "_STATE_FILE", tmp_path / "anomaly_filter_state.json")
 
 
 class DummyLogger:
@@ -86,4 +98,34 @@ def test_energy_counter_cannot_go_backwards_or_jump():
 
     # mala rozumna zmena musi projit normalne
     normal = decoder.decode(energy_t3(4_083_700), serial=None, tariff=None)
+    assert normal.values["energy_import_t3_kwh"] == 4083.7
+
+
+def test_previous_value_survives_restart_simulated_by_new_decoder_instance():
+    """
+    Regrese 2026-12-02: cold-start (prazdne _previous_values) slepe prijme
+    PRVNI cteni po restartu add-onu jako kotvu. Pokud je zrovna poskozene,
+    filtr se "otravi" a od ty chvile zahazuje VSECHNY budouci SPRAVNE
+    hodnoty. Oprava: perzistovat _previous_values na disk a nahrat je
+    znovu pri (re)startu - tenhle test simuluje restart druhou instanci
+    ObisDecoder, ktera musi zdedit stav z te prvni.
+    """
+    def energy_t3(raw_value):
+        return [CosemObject(class_id=3, logical_name="1.8.3", full_obis="1-0:1.8.3.255", attribute=2, value=raw_value)]
+
+    decoder1 = ObisDecoder(DummyLogger())
+    decoder1.decode(energy_t3(4_083_661), serial=None, tariff=None)
+
+    # "restart" - nova instance, ale STATE_FILE zustava stejny (monkeypatchnuty
+    # na stejny tmp_path pro cely test)
+    decoder2 = ObisDecoder(DummyLogger())
+    assert decoder2._previous_values.get("energy_import_t3_kwh") == 4083.661
+
+    # falesna kotva by TADY prosla bez kontroly na prazdnem stavu - s
+    # perzistenci musi byt spravne zahozena
+    poisoned = decoder2.decode(energy_t3(16_748_560), serial=None, tariff=None)
+    assert "energy_import_t3_kwh" not in poisoned.values
+
+    # a nasledujici SPRAVNA hodnota musi normalne projit (kotva neni otravena)
+    normal = decoder2.decode(energy_t3(4_083_700), serial=None, tariff=None)
     assert normal.values["energy_import_t3_kwh"] == 4083.7
