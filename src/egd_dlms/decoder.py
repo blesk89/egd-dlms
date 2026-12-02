@@ -1,7 +1,15 @@
 from typing import Any
 
-from egd_dlms.config import METER, OBIS_CONFIG
+from egd_dlms.config import CONFIG, METER, OBIS_CONFIG
 from egd_dlms.models import CosemObject, MeterState
+
+# Heuristický byte-scan parser (DlmsPushParser/CosemParser) nerespektuje
+# skutečnou DLMS/AXDR rámcovou strukturu - ojediněle narazí na falešnou shodu
+# bytového vzoru jinde v poškozeném/neúplném rámci a přečte nesmyslnou
+# hodnotu (viz memory project_egd_dlms_power_field_bug.md). Tahle vrstva má
+# sémantickou znalost (OBIS -> device_class/scale/historie), takže je to
+# správné místo pro obecný plausibility-check nad rámec `assume_no_export`.
+ANOMALY_FILTER = CONFIG.get("anomaly_filter", {})
 
 
 class ObisDecoder:
@@ -19,6 +27,7 @@ class ObisDecoder:
         # co export skutečně mají (FVE/baterie) - je to opt-in přes
         # `meter.assume_no_export: true` v configu.
         self.assume_no_export = bool(METER.get("assume_no_export", False))
+        self._previous_values: dict[str, float] = {}
 
     def decode(
         self,
@@ -65,6 +74,40 @@ class ObisDecoder:
                 )
                 continue
 
+            if not self._is_plausible(key, mapping, value):
+                self.logger.warning(
+                    "Zahozena neplausibilní hodnota '%s'=%s (obis=%s, "
+                    "předchozí=%s) - podezření na poškozený rámec",
+                    key, value, obj.full_obis, self._previous_values.get(key),
+                )
+                continue
+
             values[key] = value
 
+            if mapping.get("device_class") in ("power", "energy"):
+                self._previous_values[key] = value
+
         return MeterState(values=values)
+
+    def _is_plausible(self, key: str, mapping: dict, value: float) -> bool:
+        if not ANOMALY_FILTER.get("enabled", True):
+            return True
+
+        device_class = mapping.get("device_class")
+
+        if device_class == "power":
+            max_power_w = float(ANOMALY_FILTER.get("max_power_w", 8_000))
+            return abs(value) <= max_power_w
+
+        if device_class == "energy" and mapping.get("state_class") == "total_increasing":
+            max_jump = float(ANOMALY_FILTER.get("max_energy_jump_kwh", 50))
+            previous = self._previous_values.get(key)
+            if previous is None:
+                return True
+            if value < previous:
+                return False
+            if value - previous > max_jump:
+                return False
+            return True
+
+        return True

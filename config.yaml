@@ -46,3 +46,13 @@ watchdog:
 runtime:
   directory: runtime
   status_file: status.json
+
+# Heuristický byte-scan parser obcas narazí na falešnou shodu vzoru jinde v
+# (poškozeném/neúplném) rámci a přečte nesmyslnou hodnotu (např. výkon fáze
+# v řádu milionů W, nebo skok energetického počítadla o desítky tisíc kWh
+# v jednom push). Tenhle filtr takové hodnoty zahodí (ponechá předchozí
+# platnou hodnotu), stejně jako `meter.assume_no_export` výše, jen obecněji.
+anomaly_filter:
+  enabled: true
+  max_power_w: 8000
+  max_energy_jump_kwh: 50
